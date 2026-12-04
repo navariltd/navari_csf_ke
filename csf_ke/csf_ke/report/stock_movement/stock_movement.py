@@ -88,7 +88,7 @@ class StockBalanceReport:
 			return
 
 		self.start_from = add_days(closing_balance[0].to_date, 1)
-		res = frappe.get_doc("Stock Closing Balance", closing_balance[0].name).get_prepared_data()
+		res = frappe.get_doc("Stock Closing Entry", closing_balance[0].name).get_prepared_data()
 
 		for entry in res.data:
 			entry = frappe._dict(entry)
@@ -310,7 +310,7 @@ class StockBalanceReport:
 		if self.filters.get("ignore_closing_balance"):
 			return []
 
-		table = frappe.qb.DocType("Stock Closing Balance")
+		table = frappe.qb.DocType("Stock Closing Entry")
 
 		query = (
 			frappe.qb.from_(table)
@@ -324,13 +324,6 @@ class StockBalanceReport:
 			.orderby(table.to_date, order=Order.desc)
 			.limit(1)
 		)
-
-		for fieldname in ["warehouse", "item_code", "item_group", "warehouse_type"]:
-			if value := self.filters.get(fieldname):
-				if isinstance(value, list | tuple):
-					query = query.where(table[fieldname].isin(value))
-				else:
-					query = query.where(table[fieldname] == value)
 
 		return query.run(as_dict=True)
 
