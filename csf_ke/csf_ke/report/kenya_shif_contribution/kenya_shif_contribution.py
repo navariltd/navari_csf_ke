@@ -97,7 +97,6 @@ def get_data(filters):
 		)
 		.where(
 			(salary_details.amount != 0)
-			& (salary_slip.docstatus == 1)
 			& (salary_details.salary_component == "SHIF")
 		)
 	)
@@ -140,5 +139,8 @@ def apply_filters(query, filters, employee, salary_slip):
 		query = query.where(salary_slip.end_date <= filters["to_date"])
 	if filters.get("employee"):
 		query = query.where(employee.name == filters["employee"])
+
+	doc_status = {"Draft": 0, "Submitted": 1, "Cancelled": 2}
+	query = query.where(salary_slip.docstatus == doc_status.get(filters.get("docstatus"), 1))
 
 	return query
