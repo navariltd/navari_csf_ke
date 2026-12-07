@@ -95,10 +95,7 @@ def get_data(filters):
 			employee.tax_id,
 			salary_details.amount,
 		)
-		.where(
-			(salary_details.amount != 0)
-			& (salary_details.salary_component == "SHIF")
-		)
+		.where((salary_details.amount != 0) & (salary_details.salary_component == "SHIF"))
 	)
 
 	query = apply_filters(query, filters, employee, salary_slip)
