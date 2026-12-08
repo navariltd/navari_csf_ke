@@ -40,5 +40,12 @@ frappe.query_reports["Kenya SHIF Contribution"] = {
         };
       },
     },
+    {
+      fieldname: "docstatus",
+      label: __("Document Status"),
+      fieldtype: "Select",
+      options: ["Draft", "Submitted", "Cancelled"],
+      default: "Submitted",
+    },
   ],
 };
