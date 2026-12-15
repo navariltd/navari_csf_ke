@@ -76,6 +76,7 @@ def get_data(filters):
 	employee = frappe.qb.DocType("Employee")
 	salary_slip = frappe.qb.DocType("Salary Slip")
 	salary_details = frappe.qb.DocType("Salary Detail")
+	salary_component = frappe.qb.DocType("Salary Component")
 
 	query = (
 		frappe.qb.from_(employee)
@@ -83,6 +84,8 @@ def get_data(filters):
 		.on(employee.name == salary_slip.employee)
 		.inner_join(salary_details)
 		.on(salary_slip.name == salary_details.parent)
+		.inner_join(salary_component)
+		.on(salary_details.salary_component == salary_component.name)
 		.select(
 			salary_slip.name.as_("payslip_number"),
 			salary_slip.employee,
@@ -98,7 +101,7 @@ def get_data(filters):
 		.where(
 			(salary_details.amount != 0)
 			& (salary_slip.docstatus == 1)
-			& (salary_details.salary_component == "SHIF")
+			& (salary_component.p9a_tax_deduction_card_type == "SHIF")
 		)
 	)
 
