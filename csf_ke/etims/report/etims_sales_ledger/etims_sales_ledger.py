@@ -252,6 +252,9 @@ def get_data(filters):
 		if not key and ledger.etims_invoice:
 			key = frappe.db.get_value("eTIMS Sales Ledger Entry", ledger.etims_invoice, "sales_invoice")
 
+		if key:
+			key = frappe.db.get_value("Sales Invoice", key, "return_against") or key
+
 		key = key or "UNMATCHED_LEDGERS"
 
 		if key not in grouped:
