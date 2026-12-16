@@ -3,9 +3,11 @@
 
 import frappe
 from frappe import _
+from frappe.query_builder.functions import IfNull
 
 
 def execute(filters=None):
+	filters = frappe._dict(filters or {})
 	if filters.get("party_type") == "Customer":
 		party_naming_by = frappe.db.get_single_value("Selling Settings", "cust_master_name")
 	else:
@@ -14,19 +16,12 @@ def execute(filters=None):
 	filters["naming_series"] = party_naming_by
 
 	validate_filters(filters)
-	(
-		tds_docs,
-		tds_accounts,
-		tax_category_map,
-		journal_entry_party_map,
-		net_total_map,
-	) = get_tds_docs(filters)
+	entries = get_tds_entries(filters)
+	doc_info = get_doc_info(entries)
 
 	columns = get_columns(filters)
 
-	res = get_result(
-		filters, tds_docs, tds_accounts, tax_category_map, journal_entry_party_map, net_total_map
-	)
+	res = get_result(filters, entries, doc_info)
 	return columns, res
 
 
@@ -36,128 +31,50 @@ def validate_filters(filters):
 		frappe.throw(_("From Date must be before To Date"))
 
 
-def get_result(filters, tds_docs, tds_accounts, tax_category_map, journal_entry_party_map, net_total_map):
+def get_result(filters, entries, doc_info):
 	party_map = get_party_pan_map(filters.get("party_type"))
-	tax_rate_map = get_tax_rate_map(filters)
-	gle_map = get_gle_map(tds_docs)
+	pan = "pan" if frappe.db.has_column(filters.party_type, "pan") else "tax_id"
 
 	out = []
-	for name, details in gle_map.items():
-		for entry in details:
-			tax_amount, total_amount, grand_total, base_total = 0, 0, 0, 0
-			tax_withholding_category, rate = None, None
-			invoice_no, invoice_date = "", ""
-			bill_no, bill_date = "", ""
-			party = entry.party or entry.against
-			posting_date = entry.posting_date
-			voucher_type = entry.voucher_type
+	for entry in entries:
+		party_details = party_map.get(entry.party, {})
+		if party_details.get("party_type") == "Supplier":
+			party_name = "supplier_name"
+			party_type = "supplier_type"
+		else:
+			party_name = "customer_name"
+			party_type = "customer_type"
 
-			if voucher_type == "Journal Entry":
-				party_list = journal_entry_party_map.get(name)
-				if party_list:
-					party = party_list[0]
+		withholding_doc = doc_info.get((entry.withholding_doctype, entry.withholding_name), {})
+		taxable_doc = doc_info.get((entry.taxable_doctype, entry.taxable_name), {})
 
-			if entry.account in tds_accounts.keys():
-				tax_amount += entry.credit - entry.debit
-				# infer tax withholding category from the account if it's the single account for this category
-				tax_withholding_category = tds_accounts.get(entry.account)
-				# or else the consolidated value from the voucher document
-				if not tax_withholding_category:
-					tax_withholding_category = tax_category_map.get((voucher_type, name))
-				# or else from the party default
-				if not tax_withholding_category:
-					tax_withholding_category = party_map.get(party, {}).get("tax_withholding_category")
+		row = {
+			pan: party_details.get("pan") or party_details.get("tax_id") or entry.tax_id,
+			"party": party_details.get("name") or entry.party,
+		}
 
-				rate = tax_rate_map.get(tax_withholding_category)
-			if net_total_map.get((voucher_type, name)):
-				if voucher_type == "Journal Entry" and tax_amount and rate:
-					# back calcalute total amount from rate and tax_amount
-					if rate:
-						total_amount = grand_total = base_total = tax_amount / (rate / 100)
+		if filters.naming_series == "Naming Series":
+			row["party_name"] = party_details.get(party_name)
 
-					# Define amount index based on party type
-					amount_index = 5 if filters.get("party_type") == "Customer" else 4
-
-					# Get the raw data
-					party_data = journal_entry_party_map.get(name, [])
-					chunks = [party_data[i : i + 6] for i in range(0, len(party_data), 6)]
-
-					filtered_chunks = [
-						chunk for chunk in chunks if abs(round(chunk[amount_index])) == abs(tax_amount)
-					]
-
-					matching_entry = filtered_chunks[0] if filtered_chunks else None
-
-					if matching_entry:
-						doctype = matching_entry[1]
-						docname = matching_entry[2]
-
-						if doctype == "Purchase Invoice":
-							bill_info = frappe.db.get_value(
-								doctype, docname, ["bill_no", "bill_date"], as_dict=True
-							)
-							if bill_info:
-								bill_no = bill_info.bill_no
-								bill_date = bill_info.bill_date
-
-						elif doctype == "Sales Invoice":
-							inv_info = frappe.db.get_value(
-								doctype, docname, ["name", "posting_date"], as_dict=True
-							)
-							if inv_info:
-								invoice_no = inv_info.name
-								invoice_date = inv_info.posting_date
-
-					else:
-						bill_date = ""
-						bill_no = ""
-				elif voucher_type == "Purchase Invoice":
-					total_amount, grand_total, base_total, bill_no, bill_date = net_total_map.get(
-						(voucher_type, name)
-					)
-				else:
-					total_amount, grand_total, base_total = net_total_map.get((voucher_type, name))
-			else:
-				total_amount += entry.credit
-
-			if tax_amount:
-				if party_map.get(party, {}).get("party_type") == "Supplier":
-					party_name = "supplier_name"
-					party_type = "supplier_type"
-				else:
-					party_name = "customer_name"
-					party_type = "customer_type"
-
-				row = {
-					"pan" if frappe.db.has_column(filters.party_type, "pan") else "tax_id": party_map.get(
-						party, {}
-					).get("pan")
-					or party_map.get(party, {}).get("tax_id"),
-					"party": party_map.get(party, {}).get("name"),
-				}
-
-				if filters.naming_series == "Naming Series":
-					row["party_name"] = party_map.get(party, {}).get(party_name)
-
-				row.update(
-					{
-						"section_code": tax_withholding_category or "",
-						"entity_type": party_map.get(party, {}).get(party_type),
-						"rate": rate,
-						"total_amount": total_amount,
-						"grand_total": grand_total,
-						"base_total": base_total,
-						"tax_amount": tax_amount,
-						"transaction_date": posting_date,
-						"transaction_type": voucher_type,
-						"ref_no": name,
-						"customer_invoice_no": invoice_no,
-						"customer_invoice_date": invoice_date,
-						"supplier_invoice_no": bill_no,
-						"supplier_invoice_date": bill_date,
-					}
-				)
-				out.append(row)
+		row.update(
+			{
+				"section_code": entry.tax_withholding_category or "",
+				"entity_type": party_details.get(party_type),
+				"rate": entry.tax_rate,
+				"total_amount": entry.taxable_amount,
+				"grand_total": withholding_doc.get("grand_total", 0),
+				"base_total": withholding_doc.get("base_total", 0),
+				"tax_amount": entry.withholding_amount,
+				"transaction_date": entry.withholding_date,
+				"transaction_type": entry.withholding_doctype,
+				"ref_no": entry.withholding_name,
+				"customer_invoice_no": taxable_doc.get("customer_invoice_no", ""),
+				"customer_invoice_date": taxable_doc.get("customer_invoice_date", ""),
+				"supplier_invoice_no": taxable_doc.get("supplier_invoice_no", ""),
+				"supplier_invoice_date": taxable_doc.get("supplier_invoice_date", ""),
+			}
+		)
+		out.append(row)
 
 	out.sort(key=lambda x: x["section_code"])
 
@@ -183,26 +100,6 @@ def get_party_pan_map(party_type):
 		party_map[party.name] = party
 
 	return party_map
-
-
-def get_gle_map(documents):
-	# create gle_map of the form
-	# {"purchase_invoice": list of dict of all gle created for this invoice}
-	gle_map = {}
-
-	gle = frappe.db.get_all(
-		"GL Entry",
-		{"voucher_no": ["in", documents], "is_cancelled": 0},
-		["credit", "debit", "account", "voucher_no", "posting_date", "voucher_type", "against", "party"],
-	)
-
-	for d in gle:
-		if d.voucher_no not in gle_map:
-			gle_map[d.voucher_no] = [d]
-		else:
-			gle_map[d.voucher_no].append(d)
-
-	return gle_map
 
 
 def get_columns(filters):
@@ -331,183 +228,75 @@ def get_columns(filters):
 	return columns
 
 
-def get_tds_docs(filters):
-	tds_documents = []
-	purchase_invoices = []
-	sales_invoices = []
-	payment_entries = []
-	journal_entries = []
-	tax_category_map = frappe._dict()
-	net_total_map = frappe._dict()
-	journal_entry_party_map = frappe._dict()
-	bank_accounts = frappe.get_all("Account", {"is_group": 0, "account_type": "Bank"}, pluck="name")
-
-	_tds_accounts = frappe.get_all(
-		"Tax Withholding Account",
-		{"company": filters.get("company")},
-		["account", "parent"],
-	)
-	tds_accounts = {}
-	for tds_acc in _tds_accounts:
-		# if it turns out not to be the only tax withholding category, then don't include in the map
-		if tds_acc["account"] in tds_accounts:
-			tds_accounts[tds_acc["account"]] = None
-		else:
-			tds_accounts[tds_acc["account"]] = tds_acc["parent"]
-
-	tds_docs = get_tds_docs_query(filters, bank_accounts, list(tds_accounts.keys())).run(as_dict=True)
-
-	for d in tds_docs:
-		if d.voucher_type == "Purchase Invoice":
-			purchase_invoices.append(d.voucher_no)
-		if d.voucher_type == "Sales Invoice":
-			sales_invoices.append(d.voucher_no)
-		elif d.voucher_type == "Payment Entry":
-			payment_entries.append(d.voucher_no)
-		elif d.voucher_type == "Journal Entry":
-			journal_entries.append(d.voucher_no)
-
-		tds_documents.append(d.voucher_no)
-
-	if purchase_invoices:
-		get_doc_info(purchase_invoices, "Purchase Invoice", tax_category_map, net_total_map)
-
-	if sales_invoices:
-		get_doc_info(sales_invoices, "Sales Invoice", tax_category_map, net_total_map)
-
-	if payment_entries:
-		get_doc_info(payment_entries, "Payment Entry", tax_category_map, net_total_map)
-
-	if journal_entries:
-		journal_entry_party_map = get_journal_entry_party_map(journal_entries)
-		get_doc_info(journal_entries, "Journal Entry", tax_category_map, net_total_map)
-
-	return (
-		tds_documents,
-		tds_accounts,
-		tax_category_map,
-		journal_entry_party_map,
-		net_total_map,
-	)
-
-
-def get_tds_docs_query(filters, bank_accounts, tds_accounts):
-	if not tds_accounts:
-		frappe.throw(
-			_("No {0} Accounts found for this company.").format(frappe.bold(_("Tax Withholding"))),
-			title=_("Accounts Missing Error"),
-		)
-	gle = frappe.qb.DocType("GL Entry")
+def get_tds_entries(filters):
+	twe = frappe.qb.DocType("Tax Withholding Entry")
 	query = (
-		frappe.qb.from_(gle)
-		.select("voucher_no", "voucher_type", "against", "party")
-		.where(gle.is_cancelled == 0)
+		frappe.qb.from_(twe)
+		.select(
+			twe.party,
+			twe.tax_id,
+			twe.tax_withholding_category,
+			twe.tax_rate,
+			twe.taxable_amount,
+			twe.withholding_amount,
+			twe.taxable_doctype,
+			twe.taxable_name,
+			twe.withholding_doctype,
+			twe.withholding_name,
+			twe.withholding_date,
+		)
+		.where(twe.docstatus == 1)
+		.where(twe.status != "Duplicate")
+		.where(IfNull(twe.withholding_name, "") != "")
+		.where(twe.withholding_date >= filters.from_date)
+		.where(twe.withholding_date <= filters.to_date)
 	)
 
-	if filters.get("from_date"):
-		query = query.where(gle.posting_date >= filters.get("from_date"))
-	if filters.get("to_date"):
-		query = query.where(gle.posting_date <= filters.get("to_date"))
-
+	if filters.get("company"):
+		query = query.where(twe.company == filters.company)
+	if filters.get("party_type"):
+		query = query.where(twe.party_type == filters.party_type)
 	if filters.get("party"):
-		party = [filters.get("party")]
-		jv_condition = gle.against.isin(party) | (
-			(gle.voucher_type == "Journal Entry") & (gle.party == filters.get("party"))
-		)
-	else:
-		party = frappe.get_all(filters.get("party_type"), pluck="name")
-		jv_condition = gle.against.isin(party) | (
-			(gle.voucher_type == "Journal Entry")
-			& ((gle.party_type == filters.get("party_type")) | (gle.party_type == ""))
-		)
+		query = query.where(twe.party == filters.party)
 
-	query.where((gle.account.isin(tds_accounts) & jv_condition) | gle.party.isin(party))
-	if bank_accounts:
-		query = query.where(
-			gle.against.notin(bank_accounts) & (gle.account.isin(tds_accounts) & jv_condition)
-			| gle.party.isin(party)
-		)
-
-	return query
+	return query.run(as_dict=True)
 
 
-def get_journal_entry_party_map(journal_entries):
-	journal_entry_party_map = {}
-	for d in frappe.db.get_all(
-		"Journal Entry Account",
-		{
-			"parent": ("in", journal_entries),
-			"party_type": ("in", ("Supplier", "Customer")),
-			"party": ("is", "set"),
-		},
-		["parent", "party", "reference_type", "reference_name", "reference_due_date", "debit", "credit"],
-	):
-		if d.parent not in journal_entry_party_map:
-			journal_entry_party_map[d.parent] = []
-		journal_entry_party_map[d.parent].append(d.party)
-		journal_entry_party_map[d.parent].append(d.reference_type)
-		journal_entry_party_map[d.parent].append(d.reference_name)
-		journal_entry_party_map[d.parent].append(d.reference_due_date)
-		journal_entry_party_map[d.parent].append(d.debit)
-		journal_entry_party_map[d.parent].append(d.credit)
-
-	return journal_entry_party_map
-
-
-def get_doc_info(vouchers, doctype, tax_category_map, net_total_map=None):
-	common_fields = ["name"]
+def get_doc_info(entries):
 	fields_dict = {
 		"Purchase Invoice": [
-			"tax_withholding_category",
-			"base_tax_withholding_net_total",
 			"grand_total",
 			"base_total",
-			"bill_no",
-			"bill_date",
+			"bill_no as supplier_invoice_no",
+			"bill_date as supplier_invoice_date",
 		],
-		"Sales Invoice": ["base_net_total", "grand_total", "base_total"],
+		"Sales Invoice": [
+			"grand_total",
+			"base_total",
+			"name as customer_invoice_no",
+			"posting_date as customer_invoice_date",
+		],
 		"Payment Entry": [
-			"tax_withholding_category",
-			"paid_amount",
-			"paid_amount_after_tax",
-			"base_paid_amount",
+			"paid_amount_after_tax as grand_total",
+			"base_paid_amount as base_total",
 		],
-		"Journal Entry": ["total_amount"],
+		"Journal Entry": ["total_amount as grand_total", "total_amount as base_total"],
 	}
 
-	entries = frappe.get_all(
-		doctype, filters={"name": ("in", vouchers)}, fields=common_fields + fields_dict[doctype]
-	)
-
+	vouchers = {}
 	for entry in entries:
-		tax_category_map[(doctype, entry.name)] = entry.tax_withholding_category
-		if doctype == "Purchase Invoice":
-			value = [
-				entry.base_tax_withholding_net_total,
-				entry.grand_total,
-				entry.base_total,
-				entry.bill_no,
-				entry.bill_date,
-			]
-		elif doctype == "Sales Invoice":
-			value = [entry.base_net_total, entry.grand_total, entry.base_total]
-		elif doctype == "Payment Entry":
-			value = [entry.paid_amount, entry.paid_amount_after_tax, entry.base_paid_amount]
-		else:
-			value = [entry.total_amount] * 3
+		for doctype, name in (
+			(entry.withholding_doctype, entry.withholding_name),
+			(entry.taxable_doctype, entry.taxable_name),
+		):
+			if doctype in fields_dict and name:
+				vouchers.setdefault(doctype, set()).add(name)
 
-		net_total_map[(doctype, entry.name)] = value
+	doc_info = {}
+	for doctype, names in vouchers.items():
+		for doc in frappe.get_all(
+			doctype, filters={"name": ("in", list(names))}, fields=["name", *fields_dict[doctype]]
+		):
+			doc_info[(doctype, doc.name)] = doc
 
-
-def get_tax_rate_map(filters):
-	rate_map = frappe.get_all(
-		"Tax Withholding Rate",
-		filters={
-			"from_date": ("<=", filters.get("from_date")),
-			"to_date": (">=", filters.get("to_date")),
-		},
-		fields=["parent", "tax_withholding_rate"],
-		as_list=1,
-	)
-
-	return frappe._dict(rate_map)
+	return doc_info
