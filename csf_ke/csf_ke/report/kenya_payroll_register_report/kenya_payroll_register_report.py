@@ -159,7 +159,10 @@ def get_columns(salary_slips):
 	salary_components_data = salary_component_query.run(as_dict=True)
 
 	for component in salary_components_data:
-		salary_components[_(component.type)].append(component.salary_component)
+		# HRMS v16 adds the "Employer Contribution" type (Salary Slip table employer_contributions); it is neither an
+		# earning nor a deduction and is not part of gross, deductions or net pay, so it gets no column here (#372).
+		if _(component.type) in salary_components:
+			salary_components[_(component.type)].append(component.salary_component)
 
 	columns = (
 		columns
